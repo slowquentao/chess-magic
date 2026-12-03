@@ -1,0 +1,1033 @@
+local function cr(x)
+if cloneref then
+local ok, r = pcall(cloneref, x)
+if ok and r then return r end
+end
+return x
+end
+local Players = cr(game:GetService("Players"))
+local Http = cr(game:GetService("HttpService"))
+local ws = cr(game:GetService("Workspace"))
+local http = request or http_request or (syn and syn.request)
+if getgenv().ChessHelperCleanup then pcall(getgenv().ChessHelperCleanup) end
+local cfg = {side = nil, depth = 10, tbl = 1, timeout = 9, auto = false, style = 0, opening = nil}
+local marks, tableCache, moveCache = {}, nil, {}
+local TYPES = {Pawn = "P", Knight = "N", Bishop = "B", Rook = "R", Queen = "Q", King = "K"}
+local function hd(a, b) return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude end
+local function getTables(force)
+local ok = tableCache and #tableCache > 0
+if ok then
+for _, t in ipairs(tableCache) do
+if not (t.board.Parent and t.set.Parent) then ok = false break end
+end
+end
+if force or not ok then
+tableCache = {}
+for _, d in ipairs(ws:GetDescendants()) do
+if d:IsA("Model") and d.Name == "Board" and d.Parent and d.Parent:FindFirstChild("Pieces") then
+local sq, sum, n = {}, Vector3.zero, 0
+for _, p in ipairs(d:GetDescendants()) do
+if p:IsA("BasePart") and p.Name:match("^[a-h][1-8]$") and not sq[p.Name] then
+sq[p.Name] = p
+sum += p.Position
+n += 1
+end
+end
+if n >= 64 then table.insert(tableCache, {set = d.Parent, board = d, sq = sq, center = sum / n}) end
+end
+end
+end
+local cam = ws.CurrentCamera
+local f = cam and cam.Focus.Position or Vector3.zero
+table.sort(tableCache, function(a, b) return (a.center - f).Magnitude < (b.center - f).Magnitude end)
+return tableCache
+end
+local function pieceWorldPos(m)
+local part = m:IsA("BasePart") and m or m:FindFirstChildWhichIsA("BasePart", true)
+if part then return part.Position end
+if m:IsA("Model") then return m:GetPivot().Position end
+return nil
+end
+local function nearestSquare(t, pos)
+local best, bd = nil, math.huge
+for name, part in pairs(t.sq) do
+local d = hd(part.Position, pos)
+if d < bd then best, bd = name, d end
+end
+if not best then return nil end
+if bd > math.max(t.sq[best].Size.X, t.sq[best].Size.Z) * 0.7 then return nil end
+return best
+end
+local function readBoard(t)
+local grid, c = {}, {K = 0, k = 0, P = 0, p = 0, tw = 0, tb = 0}
+local wS, wN, bS, bN = Vector3.zero, 0, Vector3.zero, 0
+local pieces = t.set:FindFirstChild("Pieces")
+if not pieces then return nil, "mesa sem pieces" end
+for _, m in ipairs(pieces:GetChildren()) do
+local color, kind = m.Name:match("^(%a+)_(%a+)$")
+local code = kind and TYPES[kind]
+if code and (color == "White" or color == "Black") then
+local pos = pieceWorldPos(m)
+local sq = pos and nearestSquare(t, pos)
+if sq then
+if grid[sq] then return nil, "duas pecas em " .. sq .. ". espere o lance acabar" end
+local ch = (color == "White") and code or code:lower()
+grid[sq] = ch
+c[ch] = (c[ch] or 0) + 1
+if color == "White" then
+c.tw += 1; wS += pos; wN += 1
+else
+c.tb += 1; bS += pos; bN += 1
+end
+local rank = tonumber(sq:sub(2, 2))
+if code == "P" and (rank == 1 or rank == 8) then return nil, "peao na ultima linha. espere" end
+end
+end
+end
+if c.K ~= 1 or c.k ~= 1 then return nil, ("reis %d/%d. espere a peca assentar"):format(c.K, c.k) end
+if c.P > 8 or c.p > 8 or c.tw > 16 or c.tb > 16 then return nil, "contagem de pecas invalida" end
+local rows = {}
+for rank = 8, 1, -1 do
+local s, e = "", 0
+for f = 0, 7 do
+local v = grid[string.char(97 + f) .. rank]
+if v then
+if e > 0 then s ..= e; e = 0 end
+s ..= v
+else
+e += 1
+end
+end
+if e > 0 then s ..= e end
+table.insert(rows, s)
+end
+return table.concat(rows, "/"), nil, (wN > 0 and wS / wN or nil), (bN > 0 and bS / bN or nil)
+end
+local function detectSide(t, wAvg, bAvg)
+local lp = Players.LocalPlayer
+local hum = lp and lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+local seat = hum and hum.SeatPart
+if seat and seat:IsDescendantOf(t.set) then
+local n = seat.Name:lower()
+if n:find("white", 1, true) then return "w" end
+if n:find("black", 1, true) then return "b" end
+end
+local cam = ws.CurrentCamera
+if cam and wAvg and bAvg then
+local cp = cam.CFrame.Position
+return (hd(cp, wAvg) <= hd(cp, bAvg)) and "w" or "b"
+end
+return "w"
+end
+local function mm(s)
+s = tostring(s or "")
+return s:match("bestmove%s+(%a%d%a%d%a?)") or s:match("^(%a%d%a%d%a?)")
+end
+local function req(opt)
+local ok, r = pcall(http, opt)
+if ok and r and r.Body then return r end
+return nil
+end
+local function jd(r)
+local ok, d = pcall(function() return Http:JSONDecode(r.Body) end)
+if ok and type(d) == "table" then return d end
+return nil
+end
+local function lichess(fen, n)
+local r = req({Url = "https://lichess.org/api/cloud-eval?multiPv=" .. n .. "&fen=" .. Http:UrlEncode(fen), Method = "GET"})
+local d = r and r.StatusCode == 200 and jd(r)
+if not d or not d.pvs then return nil end
+local l = {}
+for _, pv in ipairs(d.pvs) do
+local m = mm(pv.moves)
+if m then table.insert(l, {mv = m, cp = pv.cp, mate = pv.mate}) end
+end
+return #l > 0 and l or nil
+end
+local SRC = {
+{"lichess", function(f)
+local l = lichess(f, 1)
+return l and l[1].mv, l and {cp = l[1].cp, mate = l[1].mate}
+end},
+{"chess-api", function(f)
+local r = req({Url = "https://chess-api.com/v1", Method = "POST", Headers = {["Content-Type"] = "application/json"},
+Body = Http:JSONEncode({fen = f, depth = math.min(cfg.depth, 14), variants = 1})})
+local d = r and jd(r)
+return d and mm(d.lan or d.move)
+end},
+{"stockfish", function(f)
+local r = req({Url = "https://stockfish.online/api/s/v2.php?fen=" .. Http:UrlEncode(f) .. "&depth=" .. math.min(cfg.depth, 12), Method = "GET"})
+local d = r and jd(r)
+return d and mm(d.bestmove)
+end},
+}
+local function race(fen, tick)
+local results, done = {}, 0
+for _, s in ipairs(SRC) do
+task.spawn(function()
+local ok, mv, ev = pcall(s[2], fen)
+if ok and mv and not results[s[1]] then results[s[1]] = {mv = mv, src = s[1], ev = ev} end
+done += 1
+end)
+end
+local t0 = os.clock()
+local firstAt = nil
+while done < #SRC do
+local el = os.clock() - t0
+if results.lichess then break end
+if next(results) then
+firstAt = firstAt or el
+if el - firstAt >= 1 then break end
+end
+if el >= cfg.timeout then break end
+if tick then tick(el) end
+task.wait(0.05)
+end
+local result = results.lichess or results["chess-api"] or results.stockfish
+return result, os.clock() - t0
+end
+local function getBest(fen, tick)
+if not http then return nil, "executor sem request" end
+local cached = moveCache[fen]
+if cached then return cached.mv, nil, "cache", 0, cached.ev end
+local r, el = race(fen, tick)
+if not r then return nil, ("sem resposta em %ds. tente de novo"):format(cfg.timeout) end
+moveCache[fen] = {mv = r.mv, ev = r.ev}
+return r.mv, nil, r.src, el, r.ev
+end
+local VAL = {P = 1, N = 3, B = 3, R = 5, Q = 9, K = 0}
+local TOL = {[1] = 60, [2] = 150, [3] = 250, [4] = 120}
+local MULT = {[1] = 1, [2] = 2, [3] = 1, [4] = 1}
+local LABEL = {[1] = "agressivo", [2] = "mortal", [3] = "captura", [4] = "mate"}
+local function sign(n) return n > 0 and 1 or (n < 0 and -1 or 0) end
+local function sqXY(s) return s:byte(1) - 96, tonumber(s:sub(2, 2)) end
+local function XYsq(x, y)
+if x < 1 or x > 8 or y < 1 or y > 8 then return nil end
+return string.char(96 + x) .. y
+end
+local function parseGrid(pl)
+local g, r = {}, 8
+for row in pl:gmatch("[^/]+") do
+local f = 0
+for ch in row:gmatch(".") do
+local n = tonumber(ch)
+if n then f += n else g[string.char(97 + f) .. r] = ch; f += 1 end
+end
+r -= 1
+end
+return g
+end
+local function attacks(g, from, piece, to)
+local fx, fy = sqXY(from)
+local tx, ty = sqXY(to)
+local dx, dy = tx - fx, ty - fy
+local k = piece:upper()
+if k == "P" then return dy == ((piece == "P") and 1 or -1) and math.abs(dx) == 1 end
+if k == "N" then return math.abs(dx) * math.abs(dy) == 2 end
+if k == "K" then return math.max(math.abs(dx), math.abs(dy)) == 1 end
+local diag = math.abs(dx) == math.abs(dy) and dx ~= 0
+local line = (dx == 0) ~= (dy == 0)
+if (k == "B" and not diag) or (k == "R" and not line) or (k == "Q" and not (diag or line)) then return false end
+local sx, sy = sign(dx), sign(dy)
+local x, y = fx + sx, fy + sy
+while x ~= tx or y ~= ty do
+if g[XYsq(x, y)] then return false end
+x += sx; y += sy
+end
+return true
+end
+local function bonus(g, mv, white, mult)
+local from, to, promo = mv:sub(1, 2), mv:sub(3, 4), mv:sub(5, 5)
+local piece = g[from]
+if not piece then return 0 end
+if cfg.style == 4 then
+local b, cap = 0, g[to]
+if cap then b += 40 + 15 * (VAL[cap:upper()] or 0) end
+if promo ~= "" then b += 100 end
+local g2 = table.clone(g)
+g2[from] = nil
+local placed = piece
+if promo ~= "" then placed = white and promo:upper() or promo:lower() end
+g2[to] = placed
+local kc = white and "k" or "K"
+for sq, ch in pairs(g2) do
+if ch == kc then
+if attacks(g2, to, placed, sq) then b += 150 end
+local kx, ky = sqXY(sq)
+local tx, ty = sqXY(to)
+if math.max(math.abs(kx - tx), math.abs(ky - ty)) <= 2 then b += 25 end
+break
+end
+end
+return b
+end
+local capMode = cfg.style == 3
+local pv = VAL[piece:upper()] or 0
+local b, cap = 0, g[to]
+if cap then
+if capMode then
+b += 200 + 100 * (VAL[cap:upper()] or 0) - 10 * pv
+else
+b += 40 + 15 * (VAL[cap:upper()] or 0)
+end
+end
+if piece:upper() == "P" and not cap and from:sub(1, 1) ~= to:sub(1, 1) then
+b += capMode and 250 or 55
+end
+if promo ~= "" then b += 100 end
+local g2 = table.clone(g)
+g2[from] = nil
+local placed = piece
+if promo ~= "" then placed = white and promo:upper() or promo:lower() end
+g2[to] = placed
+local kc = white and "k" or "K"
+for sq, ch in pairs(g2) do
+if ch == kc then
+if attacks(g2, to, placed, sq) then b += capMode and 30 or 80 end
+break
+end
+end
+return b * mult
+end
+local function pickAggressive(cands, g, side)
+local white = side == "w"
+local function ev(c)
+if c.mate then
+local m = white and c.mate or -c.mate
+if m > 0 then return 100000 - m * 100 end
+return -100000 - m * 100
+end
+local cp = c.cp or 0
+return white and cp or -cp
+end
+local best = -math.huge
+for _, c in ipairs(cands) do best = math.max(best, ev(c)) end
+if cfg.style == 4 then
+local mp, mb = nil, math.huge
+for _, c in ipairs(cands) do
+if c.mate then
+local m = white and c.mate or -c.mate
+if m > 0 and m < mb then mp, mb = c.mv, m end
+end
+end
+if mp then return mp end
+end
+local pick, pb, pe = nil, -math.huge, -math.huge
+for _, c in ipairs(cands) do
+local v = ev(c)
+if v >= best - TOL[cfg.style] then
+local b = bonus(g, c.mv, white, MULT[cfg.style])
+if b > pb or (b == pb and v > pe) then pick, pb, pe = c.mv, b, v end
+end
+end
+return pick
+end
+local function getStyled(fen, side, pl, tick)
+if cfg.style == 0 then return getBest(fen, tick) end
+if not http then return nil, "executor sem request" end
+local key = fen .. "|" .. cfg.style
+local cached = moveCache[key]
+if cached then return cached.mv, nil, "cache", 0, cached.ev end
+local cands, fin = nil, false
+task.spawn(function()
+cands = lichess(fen, 5)
+fin = true
+end)
+local t0 = os.clock()
+while not fin and os.clock() - t0 < cfg.timeout * 0.5 do
+if tick then tick(os.clock() - t0) end
+task.wait(0.05)
+end
+local mv = cands and pickAggressive(cands, parseGrid(pl), side)
+if not mv then return getBest(fen, tick) end
+local ev = nil
+for _, c in ipairs(cands) do
+if c.mv == mv then ev = {cp = c.cp, mate = c.mate} end
+end
+moveCache[key] = {mv = mv, ev = ev}
+return mv, nil, LABEL[cfg.style] or "estilo", os.clock() - t0, ev
+end
+local function clearMarks()
+for _, m in ipairs(marks) do pcall(function() m:Destroy() end) end
+marks = {}
+end
+local function mark(t, name, color)
+local sq = t.sq[name]
+if not sq then return end
+local p = Instance.new("Part")
+p.Anchored = true
+p.CanCollide = false
+p.CanQuery = false
+p.CanTouch = false
+p.CastShadow = false
+p.Size = Vector3.new(sq.Size.X * 0.9, 0.15, sq.Size.Z * 0.9)
+p.CFrame = sq.CFrame + Vector3.new(0, 0.12, 0)
+p.Color = color
+p.Material = Enum.Material.Neon
+p.Transparency = 0.4
+p.Parent = ws
+table.insert(marks, p)
+end
+getgenv().CH = {
+cfg = cfg,
+getTables = getTables,
+readBoard = readBoard,
+detectSide = detectSide,
+getStyled = getStyled,
+mark = mark,
+clearMarks = clearMarks,
+}
+getgenv().CHBOOK = {
+stafford = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"] = "e7e5",
+["rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R"] = "g8f6",
+["rnbqkb1r/pppp1ppp/5n2/4N3/4P3/8/PPPP1PPP/RNBQKB1R"] = "b8c6",
+}},
+holandesa = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR"] = "f7f5",
+["rnbqkbnr/ppppp1pp/8/5p2/2PP4/8/PP2PPPP/RNBQKBNR"] = "g8f6",
+["rnbqkbnr/ppppp1pp/8/5p2/3P4/5N2/PPP1PPPP/RNBQKB1R"] = "g8f6",
+["rnbqkbnr/ppppp1pp/8/5p2/3P4/6P1/PPP1PP1P/RNBQKBNR"] = "g8f6",
+}},
+rei = {cor = "w", m = {
+["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"] = "e2e4",
+["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR"] = "f2f4",
+["rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR"] = "g1f3",
+["rnbqkbnr/pppp1p1p/8/6p1/4Pp2/5N2/PPPP2PP/RNBQKB1R"] = "h2h4",
+}},
+italiana = {cor = "w", m = {
+["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"] = "e2e4",
+["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR"] = "g1f3",
+["r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R"] = "f1c4",
+}},
+londres = {cor = "w", m = {
+["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"] = "d2d4",
+["rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR"] = "c1f4",
+["rnbqkb1r/ppp1pppp/5n2/3p4/3P1B2/8/PPP1PPPP/RN1QKBNR"] = "e2e3",
+}},
+siciliana = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"] = "c7c5",
+["rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R"] = "d7d6",
+["rnbqkbnr/pp2pppp/3p4/2p5/3PP3/5N2/PPP2PPP/RNBQKB1R"] = "c5d4",
+["rnbqkbnr/pp2pppp/3p4/8/3NP3/8/PPP2PPP/RNBQKB1R"] = "g8f6",
+}},
+louco = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR"] = "e7e5",
+["rnbqkbnr/pppppppp/8/8/6P1/8/PPPPPP1P/RNBQKBNR"] = "e7e5",
+["rnbqkbnr/pppppppp/8/8/5P2/8/PPPPP1PP/RNBQKBNR"] = "e7e5",
+["rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR"] = "d8h4",
+["rnbqkbnr/pppp1ppp/8/4p3/5PP1/8/PPPPP2P/RNBQKBNR"] = "d8h4",
+}},
+caro = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"] = "c7c6",
+["rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR"] = "d7d5",
+["rnbqkbnr/pp2pppp/2p5/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR"] = "d5e4",
+["rnbqkbnr/pp2pppp/2p5/8/3PN3/8/PPP2PPP/R1BQKBNR"] = "c8f5",
+["rnbqkbnr/pp2pppp/2p5/3pP3/3P4/8/PPP2PPP/RNBQKBNR"] = "c8f5",
+}},
+francesa = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"] = "e7e6",
+["rnbqkbnr/pppp1ppp/4p3/8/3PP3/8/PPP2PPP/RNBQKBNR"] = "d7d5",
+["rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR"] = "g8f6",
+["rnbqkbnr/ppp2ppp/4p3/3pP3/3P4/8/PPP2PPP/RNBQKBNR"] = "c7c5",
+["rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPPN1PPP/R1BQKBNR"] = "c7c5",
+["rnbqkb1r/ppp2ppp/4pn2/3p2B1/3PP3/2N5/PPP2PPP/R2QKBNR"] = "f8e7",
+}},
+escandinava = {cor = "b", m = {
+["rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"] = "d7d5",
+["rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR"] = "d8d5",
+["rnb1kbnr/ppp1pppp/8/3q4/8/2N5/PPPP1PPP/R1BQKBNR"] = "d5a5",
+["rnb1kbnr/ppp1pppp/8/q7/3P4/2N5/PPP2PPP/R1BQKBNR"] = "g8f6",
+}},
+evans = {cor = "w", m = {
+["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"] = "e2e4",
+["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR"] = "g1f3",
+["r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R"] = "f1c4",
+["r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R"] = "b2b4",
+["r1bqk1nr/pppp1ppp/2n5/4p3/1bB1P3/5N2/P1PP1PPP/RNBQK2R"] = "c2c3",
+}},
+dama = {cor = "w", m = {
+["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"] = "d2d4",
+["rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR"] = "c2c4",
+["rnbqkbnr/ppp2ppp/4p3/3p4/2PP4/8/PP2PPPP/RNBQKBNR"] = "b1c3",
+["rnbqkb1r/ppp2ppp/4pn2/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR"] = "c1g5",
+["rnbqkbnr/pp2pppp/2p5/3p4/2PP4/8/PP2PPPP/RNBQKBNR"] = "g1f3",
+["rnbqkb1r/pp2pppp/2p2n2/3p4/2PP4/5N2/PP2PPPP/RNBQKB1R"] = "b1c3",
+["rnbqkbnr/ppp1pppp/8/8/2pP4/8/PP2PPPP/RNBQKBNR"] = "g1f3",
+}},
+pastor = {cor = "w", m = {
+["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"] = "e2e4",
+["rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR"] = "d1h5",
+["r1bqkbnr/pppp1ppp/2n5/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR"] = "f1c4",
+["r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR"] = "h5f7",
+}},
+}
+local function cr(x)
+if cloneref then
+local ok, r = pcall(cloneref, x)
+if ok and r then return r end
+end
+return x
+end
+if getgenv().ChessHelperCleanup then pcall(getgenv().ChessHelperCleanup) end
+local Players = cr(game:GetService("Players"))
+local UIS = cr(game:GetService("UserInputService"))
+local function notify(t)
+pcall(function()
+cr(game:GetService("StarterGui")):SetCore("SendNotification", {Title = "ChessHelper", Text = t, Duration = 4})
+end)
+end
+local CH = getgenv().CH
+if not CH then
+notify("rode a parte 1 primeiro")
+return
+end
+if not getgenv().CHBOOK then
+notify("rode a parte 2 (livro) antes")
+return
+end
+local cfg = CH.cfg
+cfg.openings = cfg.openings or {}
+cfg.autoStrat = true
+local Http = cr(game:GetService("HttpService"))
+local FILE = "ChessHelper_cfg.json"
+local function saveCfg()
+if not writefile then return end
+pcall(function()
+writefile(FILE, Http:JSONEncode({side = cfg.side or "", style = cfg.style, timeout = cfg.timeout, autoV2 = cfg.autoStrat == true}))
+end)
+end
+pcall(function()
+if readfile and isfile and isfile(FILE) then
+local d = Http:JSONDecode(readfile(FILE))
+if d.side == "w" or d.side == "b" then cfg.side = d.side end
+if type(d.style) == "number" and d.style >= 0 and d.style <= 4 then cfg.style = d.style end
+if type(d.timeout) == "number" and d.timeout >= 3 and d.timeout <= 15 then cfg.timeout = d.timeout end
+if d.autoV2 ~= nil then cfg.autoStrat = (d.autoV2 == true) end
+end
+end)
+local conns = {}
+local busy, lastFEN, alive = false, "", true
+local C_BASE = Color3.fromRGB(48, 48, 56)
+local C_SEL = Color3.fromRGB(35, 55, 125)
+local C_TXT = Color3.fromRGB(235, 235, 235)
+local function rnd(o, r) Instance.new("UICorner", o).CornerRadius = r end
+local function drag(obj, onTap)
+local on, st, sp, moved = false, nil, nil, false
+table.insert(conns, obj.InputBegan:Connect(function(i)
+if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+on, moved, st, sp = true, false, i.Position, obj.Position
+end
+end))
+table.insert(conns, UIS.InputChanged:Connect(function(i)
+if on and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+local d = i.Position - st
+if d.Magnitude > 6 then moved = true end
+if moved then obj.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y) end
+end
+end))
+table.insert(conns, UIS.InputEnded:Connect(function(i)
+if on and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1) then
+on = false
+if not moved and onTap then onTap() end
+end
+end))
+end
+local gui = Instance.new("ScreenGui")
+gui.Name = "ChessHelper"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+gui.IgnoreGuiInset = true
+local lp = Players.LocalPlayer
+local pg = lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 10))
+if pg then
+gui.Parent = pg
+else
+pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+end
+local frame
+local fab = Instance.new("TextButton")
+fab.Name = "ChessFab"
+fab.AnchorPoint = Vector2.new(0.5, 0.5)
+fab.Size = UDim2.fromOffset(52, 52)
+fab.Position = UDim2.new(0.5, 0, 0.5, 0)
+fab.BackgroundColor3 = C_SEL
+fab.TextColor3 = C_TXT
+fab.Font = Enum.Font.GothamBold
+fab.TextSize = 20
+fab.Text = "C"
+fab.BorderSizePixel = 0
+fab.ZIndex = 10
+fab.Parent = gui
+rnd(fab, UDim.new(1, 0))
+drag(fab, function() if frame then frame.Visible = not frame.Visible end end)
+notify("botao criado")
+frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(260, 250)
+frame.Position = UDim2.new(0, 20, 0.15, 0)
+frame.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = gui
+rnd(frame, UDim.new(0, 8))
+drag(frame, nil)
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -44, 0, 40)
+status.Position = UDim2.fromOffset(8, 4)
+status.BackgroundTransparency = 1
+status.TextColor3 = C_TXT
+status.Font = Enum.Font.GothamMedium
+status.TextSize = 13
+status.TextWrapped = true
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Text = "pronto"
+status.Parent = frame
+local function btn(parent, text, y, cb)
+local b = Instance.new("TextButton")
+b.Size = UDim2.new(1, 0, 0, 28)
+b.Position = UDim2.fromOffset(0, y)
+b.BackgroundColor3 = C_BASE
+b.TextColor3 = C_TXT
+b.Font = Enum.Font.Gotham
+b.TextSize = 13
+b.Text = text
+b.BorderSizePixel = 0
+b.Parent = parent
+rnd(b, UDim.new(0, 6))
+table.insert(conns, b.MouseButton1Click:Connect(function() task.spawn(cb, b) end))
+return b
+end
+local closeB = Instance.new("TextButton")
+closeB.Size = UDim2.fromOffset(24, 24)
+closeB.Position = UDim2.new(1, -32, 0, 8)
+closeB.BackgroundColor3 = C_BASE
+closeB.TextColor3 = C_TXT
+closeB.Font = Enum.Font.GothamBold
+closeB.TextSize = 13
+closeB.Text = "x"
+closeB.BorderSizePixel = 0
+closeB.Parent = frame
+rnd(closeB, UDim.new(0, 6))
+table.insert(conns, closeB.MouseButton1Click:Connect(function()
+if getgenv().ChessHelperCleanup then getgenv().ChessHelperCleanup() end
+end))
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -16, 0, 26)
+tabBar.Position = UDim2.fromOffset(8, 48)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = frame
+local tabDefs = {{"inicio", "Início"}, {"team", "Team"}, {"jogadas", "Jogadas"}, {"mais", "Informações"}}
+local pages, tabBtns = {}, {}
+local function showPage(key)
+for k, p in pairs(pages) do p.Visible = (k == key) end
+for k, b in pairs(tabBtns) do b.BackgroundColor3 = (k == key) and C_SEL or C_BASE end
+end
+for i, def in ipairs(tabDefs) do
+local key = def[1]
+local tb = Instance.new("TextButton")
+tb.Size = UDim2.new(0.25, -3, 1, 0)
+tb.Position = UDim2.new((i - 1) * 0.25, 0, 0, 0)
+tb.BackgroundColor3 = C_BASE
+tb.TextColor3 = C_TXT
+tb.Font = Enum.Font.GothamMedium
+tb.TextScaled = true
+tb.Text = def[2]
+tb.BorderSizePixel = 0
+tb.Parent = tabBar
+rnd(tb, UDim.new(0, 6))
+local lim = Instance.new("UITextSizeConstraint")
+lim.MaxTextSize = 12
+lim.MinTextSize = 8
+lim.Parent = tb
+tabBtns[key] = tb
+table.insert(conns, tb.MouseButton1Click:Connect(function() showPage(key) end))
+local pgf = Instance.new("Frame")
+pgf.Size = UDim2.new(1, -16, 1, -88)
+pgf.Position = UDim2.fromOffset(8, 82)
+pgf.BackgroundTransparency = 1
+pgf.Visible = false
+pgf.Parent = frame
+pages[key] = pgf
+end
+local BOOK = getgenv().CHBOOK
+local function bookMove(pl, side)
+local o = cfg.openings[side]
+local b = o and BOOK[o]
+return b and b.m[pl]
+end
+local markedPL, markedTbl = nil, nil
+local prevPL, prevGrid, candPL, candN = nil, nil, nil, 0
+local turn, sideCache, suggestedPL = nil, nil, nil
+local tries, lastTry, lockedTable = 0, 0, nil
+local function resetBaseline()
+prevPL, prevGrid, candPL, candN = nil, nil, nil, 0
+suggestedPL, tries = nil, 0
+end
+local function parseGrid(pl)
+local g, r = {}, 8
+for row in pl:gmatch("[^/]+") do
+local f = 0
+for ch in row:gmatch(".") do
+local n = tonumber(ch)
+if n then f += n else g[string.char(97 + f) .. r] = ch; f += 1 end
+end
+r -= 1
+end
+return g
+end
+local function moverColor(old, new)
+local seen
+for sq, ch in pairs(new) do
+if old[sq] ~= ch then
+local c = (ch == ch:upper()) and "w" or "b"
+if seen and seen ~= c then return nil end
+seen = c
+end
+end
+return seen
+end
+local function other(c) return c == "w" and "b" or "w" end
+local function countPlies(old, new)
+local n = 0
+for sq, ch in pairs(new) do
+if old[sq] ~= ch then n += 1 end
+end
+if old.e1 == "K" and not new.e1 and ((new.g1 == "K" and new.f1 == "R") or (new.c1 == "K" and new.d1 == "R")) then n -= 1 end
+if old.e8 == "k" and not new.e8 and ((new.g8 == "k" and new.f8 == "r") or (new.c8 == "k" and new.d8 == "r")) then n -= 1 end
+return math.max(n, 1)
+end
+local function seatedTable(tables)
+local lpc = Players.LocalPlayer and Players.LocalPlayer.Character
+local hum = lpc and lpc:FindFirstChildOfClass("Humanoid")
+local seat = hum and hum.SeatPart
+if not seat then return nil end
+for _, t in ipairs(tables) do
+if seat:IsDescendantOf(t.set) then return t end
+end
+return nil
+end
+local function pickTable()
+local tables = CH.getTables(false)
+if #tables == 0 then tables = CH.getTables(true) end
+if #tables == 0 then return nil end
+local want = seatedTable(tables)
+if not want then
+if lockedTable and lockedTable.board.Parent and lockedTable.set.Parent then
+want = lockedTable
+else
+want = tables[cfg.tbl] or tables[1]
+end
+end
+if not lockedTable or lockedTable.board ~= want.board then
+lockedTable = want
+turn, sideCache = nil, nil
+resetBaseline()
+else
+lockedTable = want
+end
+return lockedTable
+end
+local function currentSide(t, wAvg, bAvg)
+if cfg.side then return cfg.side end
+if not sideCache then sideCache = CH.detectSide(t, wAvg, bAvg) end
+return sideCache
+end
+local START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+local moved = {}
+local function trackMoves(g, pl)
+if pl == START then moved = {} end
+if g.e1 ~= "K" then moved.wk = true end
+if g.h1 ~= "R" then moved.wrh = true end
+if g.a1 ~= "R" then moved.wra = true end
+if g.e8 ~= "k" then moved.bk = true end
+if g.h8 ~= "r" then moved.brh = true end
+if g.a8 ~= "r" then moved.bra = true end
+end
+local function castleStr(g)
+local s = ""
+if g.e1 == "K" and not moved.wk then
+if g.h1 == "R" and not moved.wrh then s ..= "K" end
+if g.a1 == "R" and not moved.wra then s ..= "Q" end
+end
+if g.e8 == "k" and not moved.bk then
+if g.h8 == "r" and not moved.brh then s ..= "k" end
+if g.a8 == "r" and not moved.bra then s ..= "q" end
+end
+return s == "" and "-" or s
+end
+local epSq, epPL = nil, nil
+local function calcEP(old, new, pl)
+epSq, epPL = nil, pl
+if not old then return end
+for f = 0, 7 do
+local file = string.char(97 + f)
+local l, r = string.char(96 + f), string.char(98 + f)
+if old[file .. "2"] == "P" and not new[file .. "2"] and new[file .. "4"] == "P" and not old[file .. "4"] then
+if new[l .. "4"] == "p" or new[r .. "4"] == "p" then epSq = file .. "3" end
+elseif old[file .. "7"] == "p" and not new[file .. "7"] and new[file .. "5"] == "p" and not old[file .. "5"] then
+if new[l .. "5"] == "P" or new[r .. "5"] == "P" then epSq = file .. "6" end
+end
+end
+end
+local function epField(pl, side)
+if epPL ~= pl or not epSq then return "-" end
+local r = epSq:sub(2, 2)
+if (r == "3" and side == "b") or (r == "6" and side == "w") then return epSq end
+return "-"
+end
+local function evText(ev, side)
+if not ev then return "" end
+local white = side == "w"
+if ev.mate then
+local m = white and ev.mate or -ev.mate
+if m > 0 then return (" | mate em %d"):format(m) end
+return (" | mate contra em %d"):format(-m)
+end
+if ev.cp then
+local v = (white and ev.cp or -ev.cp) / 100
+return (" | %+.1f"):format(v)
+end
+return ""
+end
+local AUTO_ORDER = {
+w = {"londres", "dama", "italiana", "evans", "rei", "pastor"},
+b = {"caro", "francesa", "siciliana", "escandinava", "holandesa", "louco", "stafford"},
+}
+local function autoBook(pl, side)
+for _, k in ipairs(AUTO_ORDER[side] or {}) do
+local b = BOOK[k]
+local m = b and b.m[pl]
+if m then return m, k end
+end
+return nil
+end
+local refOpen
+local function analyze(silent)
+if busy then return end
+busy = true
+local okRun, e = pcall(function()
+local t = pickTable()
+if not t then
+if not silent then status.Text = "nenhuma mesa achada" end
+return
+end
+local pl, err, wAvg, bAvg = CH.readBoard(t)
+if not pl then
+if not silent then status.Text = tostring(err) end
+return
+end
+local side = currentSide(t, wAvg, bAvg)
+local g0 = parseGrid(pl)
+trackMoves(g0, pl)
+local fen = pl .. " " .. side .. " " .. castleStr(g0) .. " " .. epField(pl, side) .. " 0 1"
+local autoNote = nil
+local mv, err2, src, el, ev = bookMove(pl, side), nil, "livro", 0, nil
+local ended = false
+if not mv and cfg.openings[side] then
+cfg.openings[side] = nil
+refOpen()
+ended = true
+end
+if not mv and cfg.autoStrat then
+mv, autoNote = autoBook(pl, side)
+end
+if not mv then
+status.Text = "pensando..."
+mv, err2, src, el, ev = CH.getStyled(fen, side, pl, function(sec)
+status.Text = ("pensando... %.1fs"):format(sec)
+end)
+end
+if not mv then
+status.Text = "erro: " .. tostring(err2)
+return
+end
+lastFEN = fen
+local okN, plNow = pcall(CH.readBoard, t)
+if okN and plNow and plNow ~= pl then return end
+CH.clearMarks()
+CH.mark(t, mv:sub(1, 2), Color3.fromRGB(255, 200, 0))
+CH.mark(t, mv:sub(3, 4), Color3.fromRGB(0, 255, 120))
+markedPL, markedTbl = pl, t
+suggestedPL = pl
+status.Text = ("melhor: %s (%s) [%s %.1fs]"):format(mv, side == "w" and "brancas" or "pretas", src, el or 0)
+.. evText(ev, side)
+.. (autoNote and (" | auto: " .. autoNote) or "")
+.. (ended and " | livro encerrado" or "")
+end)
+if not okRun then status.Text = "erro: " .. tostring(e) end
+busy = false
+end
+btn(pages.inicio, "analisar", 0, function() lastFEN = ""; analyze(false) end)
+local bW, bB
+local function refTeam()
+bW.BackgroundColor3 = (cfg.side == "w") and C_SEL or C_BASE
+bB.BackgroundColor3 = (cfg.side == "b") and C_SEL or C_BASE
+end
+bW = btn(pages.team, "brancas", 0, function()
+cfg.side = (cfg.side == "w") and nil or "w"
+lastFEN = ""
+resetBaseline()
+status.Text = cfg.side and "auto: esperando o adversario jogar" or "pronto"
+refTeam()
+saveCfg()
+end)
+bB = btn(pages.team, "pretas", 32, function()
+cfg.side = (cfg.side == "b") and nil or "b"
+lastFEN = ""
+resetBaseline()
+status.Text = cfg.side and "auto: esperando o adversario jogar" or "pronto"
+refTeam()
+saveCfg()
+end)
+local OPEN_LIST = {
+"stafford", "holandesa", "siciliana", "louco", "caro", "francesa", "escandinava",
+"rei", "italiana", "londres", "evans", "dama", "pastor",
+}
+local OPEN_NAME = {
+stafford = "gambito stafford",
+holandesa = "defesa holandesa",
+rei = "gambito do rei",
+italiana = "italiana",
+londres = "sistema londres",
+siciliana = "siciliana",
+louco = "mate do louco",
+caro = "caro-kann",
+francesa = "francesa",
+escandinava = "escandinava",
+evans = "gambito evans",
+dama = "gambito da dama",
+pastor = "mate do pastor",
+}
+local openBtns = {}
+function refOpen()
+for k, b in pairs(openBtns) do
+b.BackgroundColor3 = (cfg.openings[BOOK[k].cor] == k) and C_SEL or C_BASE
+end
+end
+local autoBtn
+local function refAuto()
+autoBtn.Text = "auto estrategias: " .. (cfg.autoStrat and "on" or "off")
+autoBtn.BackgroundColor3 = cfg.autoStrat and C_SEL or C_BASE
+end
+autoBtn = btn(pages.jogadas, "auto estrategias: off", 0, function()
+cfg.autoStrat = not cfg.autoStrat
+refAuto()
+saveCfg()
+end)
+refAuto()
+local list = Instance.new("ScrollingFrame")
+list.Position = UDim2.fromOffset(0, 32)
+list.Size = UDim2.new(1, 0, 1, -32)
+list.BackgroundTransparency = 1
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 3
+list.CanvasSize = UDim2.fromOffset(0, #OPEN_LIST * 32)
+list.Parent = pages.jogadas
+for i, k in ipairs(OPEN_LIST) do
+local label = OPEN_NAME[k] .. " (" .. (BOOK[k].cor == "w" and "brancas" or "pretas") .. ")"
+local b = btn(list, label, (i - 1) * 32, function()
+local c = BOOK[k].cor
+cfg.openings[c] = (cfg.openings[c] == k) and nil or k
+refOpen()
+if cfg.openings[c] then
+if cfg.side and cfg.side ~= c then
+status.Text = "ativa para " .. (c == "w" and "brancas" or "pretas")
+else
+lastFEN = ""
+analyze(false)
+end
+end
+end)
+b.Size = UDim2.new(1, -6, 0, 28)
+openBtns[k] = b
+end
+local styleNames = {[0] = "normal", [1] = "agressivo", [2] = "mortal", [3] = "captura", [4] = "mate"}
+btn(pages.mais, "estilo: " .. styleNames[cfg.style], 0, function(b)
+cfg.style = (cfg.style + 1) % 5
+lastFEN = ""
+b.Text = "estilo: " .. styleNames[cfg.style]
+saveCfg()
+end)
+local RITMOS = {{"1 min", 3}, {"3 min", 5}, {"10 min", 9}, {"sem pressa", 14}}
+local ri = 3
+for i, r in ipairs(RITMOS) do
+if r[2] == cfg.timeout then ri = i end
+end
+cfg.timeout = RITMOS[ri][2]
+btn(pages.mais, "ritmo: " .. RITMOS[ri][1], 32, function(b)
+ri = ri % #RITMOS + 1
+cfg.timeout = RITMOS[ri][2]
+b.Text = "ritmo: " .. RITMOS[ri][1]
+saveCfg()
+end)
+showPage("inicio")
+refTeam()
+refOpen()
+if cfg.side then status.Text = "auto: esperando o adversario jogar" end
+task.spawn(function()
+while alive do
+if markedPL and markedTbl then
+local ok, pl = pcall(CH.readBoard, markedTbl)
+if ok and pl and pl ~= markedPL then
+CH.clearMarks()
+markedPL = nil
+end
+end
+task.wait(0.3)
+end
+end)
+task.spawn(function()
+while alive do
+local t = pickTable()
+if not t then
+task.wait(2)
+else
+local ok, pl, _, wAvg, bAvg = pcall(CH.readBoard, t)
+if ok and pl then
+if pl == candPL then candN += 1 else candPL, candN = pl, 1 end
+if candN >= 2 and pl ~= prevPL then
+local g = parseGrid(pl)
+trackMoves(g, pl)
+calcEP(prevGrid, g, pl)
+if pl == START then
+turn, sideCache = "w", nil
+elseif prevGrid then
+local mover = moverColor(prevGrid, g)
+local n = countPlies(prevGrid, g)
+if n > 4 then
+turn = nil
+elseif mover then
+turn = other(mover)
+elseif turn and n % 2 == 1 then
+turn = other(turn)
+end
+end
+prevPL, prevGrid = pl, g
+tries = 0
+end
+if candN >= 2 then
+local aside = cfg.side
+if not aside and (cfg.openings.w or cfg.openings.b or cfg.autoStrat) then
+aside = currentSide(t, wAvg, bAvg)
+end
+local startOk = pl ~= START or cfg.openings.w or cfg.autoStrat
+if aside and turn == aside and startOk and pl ~= suggestedPL
+and not busy and tries < 4 and os.clock() - lastTry > 1.5 then
+tries += 1
+lastTry = os.clock()
+task.spawn(analyze, true)
+end
+end
+end
+end
+task.wait(0.4)
+end
+end)
+getgenv().ChessHelperCleanup = function()
+alive = false
+for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+CH.clearMarks()
+pcall(function() gui:Destroy() end)
+getgenv().ChessHelperCleanup = nil
+end
+notify("carregado")
